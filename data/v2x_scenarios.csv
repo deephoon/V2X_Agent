@@ -1,0 +1,6 @@
+scenario_id,scenario_name,ego_speed_mps,ego_accel_mps2,ego_heading_deg,object_id,object_type,object_x,object_y,object_speed_mps,object_heading_deg,source,confidence,latency_ms,packet_loss,network_rssi_dbm,message_age_ms,road_friction,visibility_m,vin,lat,lon,location_name
+S001,normal_following,10.5,0.0,0,VEH-001,vehicle,35,0,8.5,0,vehicle,0.92,35,0.005,-65,40,0.8,500,1HGCM82633A004352,37.4963,126.9572,Soongsil University
+S002,blind_spot_pedestrian,12.5,-1.2,0,PED-001,pedestrian,18,3,1.4,90,infrastructure,0.91,120,0.048,-82,180,0.3,50,1HGCM82633A004352,37.4963,126.9572,Soongsil University
+S003,cross_traffic_vehicle,9.0,0.5,0,VEH-002,vehicle,15,-8,11.0,45,infrastructure,0.88,80,0.020,-75,90,0.6,200,1HGCM82633A004352,37.4963,126.9572,Soongsil University
+S004,stale_v2x_message,13.0,0.0,0,PED-002,pedestrian,16,2,1.2,180,infrastructure,0.84,230,0.075,-95,320,0.8,1000,1HGCM82633A004352,37.4963,126.9572,Soongsil University
+S005,low_confidence_object,8.0,0.0,0,UNKNOWN-001,unknown,20,4,0.0,0,infrastructure,0.52,60,0.010,-68,70,0.8,300,1HGCM82633A004352,37.4963,126.9572,Soongsil University

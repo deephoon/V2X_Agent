@@ -9,6 +9,8 @@ import { ScenarioPanel } from "./components/ScenarioPanel";
 import { XaiHudPanel } from "./components/XaiHudPanel";
 import { EvidenceGrid } from "./components/EvidenceGrid";
 import { WeatherCard } from "./components/WeatherCard";
+import { TrafficContextCard } from "./components/TrafficContextCard";
+import { EVChargingStationCard } from "./components/EVChargingStationCard";
 import { VehicleInfoCard } from "./components/VehicleInfoCard";
 import { RecommendedActions } from "./components/RecommendedActions";
 import { McpTimeline } from "./components/McpTimeline";
@@ -191,6 +193,8 @@ export default function App() {
                 baseRiskScore={result.base_risk_score ?? result.risk_score}
                 adjustedRiskScore={result.adjusted_risk_score ?? result.risk_score}
                 brakingMultiplier={result.braking_multiplier ?? 1.0}
+                weatherRiskMultiplier={result.weather_risk_multiplier ?? 1.0}
+                trafficRiskMultiplier={result.traffic_risk_multiplier ?? 1.0}
                 scene={result.scene}
                 gemini={result.gemini}
                 evidence={result.evidence}
@@ -225,6 +229,8 @@ export default function App() {
                 highRisk={result.risk_level === "HIGH"}
               />
               <WeatherCard weather={result.weather} />
+              <TrafficContextCard traffic={result.traffic} />
+              <EVChargingStationCard stationContext={result.ev_charging_station} />
               <VehicleInfoCard vehicle={result.vehicle_info} />
               <McpTimeline usedTools={result.used_tools} />
             </>

@@ -31,6 +31,11 @@ export function EvidenceGrid({ evidence }: { evidence: Evidence }) {
         <Cell label="Packet Loss" value={`${(evidence.packet_loss * 100).toFixed(1)}%`} tone={evidence.packet_loss > 0.03 ? "warning" : ""} />
         <Cell label="RSSI" value={`${evidence.rssi_dbm} dBm`} tone={evidence.rssi_dbm < -85 ? "warning" : ""} />
         <Cell label="Message Age" value={`${evidence.message_age_ms} ms`} tone={evidence.message_age_ms > 150 ? "warning" : ""} />
+        <Cell label="Base Risk" value={(evidence.base_risk_score ?? 0).toFixed(2)} />
+        <Cell label="Adjusted Risk" value={(evidence.adjusted_risk_score ?? 0).toFixed(2)} tone="danger" />
+        <Cell label="Brake x" value={(evidence.braking_multiplier ?? 1).toFixed(2)} />
+        <Cell label="Weather x" value={(evidence.weather_risk_multiplier ?? 1).toFixed(2)} />
+        <Cell label="Traffic x" value={(evidence.traffic_risk_multiplier ?? 1).toFixed(2)} />
       </div>
     </section>
   );

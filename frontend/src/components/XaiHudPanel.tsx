@@ -9,6 +9,8 @@ interface Props {
   baseRiskScore: number;
   adjustedRiskScore: number;
   brakingMultiplier: number;
+  weatherRiskMultiplier: number;
+  trafficRiskMultiplier: number;
   scene: Scene;
   gemini: GeminiBriefing;
   evidence: { distance_m: number; ttc_sec: number; object_type: string; source: string };
@@ -23,6 +25,8 @@ export function XaiHudPanel({
   baseRiskScore,
   adjustedRiskScore,
   brakingMultiplier,
+  weatherRiskMultiplier,
+  trafficRiskMultiplier,
   scene,
   gemini,
   evidence,
@@ -90,6 +94,12 @@ export function XaiHudPanel({
           </div>
           <div className="risk-score-line">
             braking x<b>{brakingMultiplier.toFixed(2)}</b>
+          </div>
+          <div className="risk-score-line">
+            weather x<b>{weatherRiskMultiplier.toFixed(2)}</b>
+          </div>
+          <div className="risk-score-line">
+            traffic x<b>{trafficRiskMultiplier.toFixed(2)}</b>
           </div>
         </div>
       </div>

@@ -27,6 +27,11 @@ export interface Evidence {
   packet_loss: number;
   rssi_dbm: number;
   message_age_ms: number;
+  base_risk_score?: number;
+  adjusted_risk_score?: number;
+  braking_multiplier?: number;
+  weather_risk_multiplier?: number;
+  traffic_risk_multiplier?: number;
 }
 
 export interface SceneObject {
@@ -63,11 +68,34 @@ export interface WeatherContext {
   source: string;
   status: "success" | "fallback";
   weather_status: string;
-  temperature_c: number;
+  temperature_c: number | null;
   precipitation_mm: number;
   rain_mm: number;
-  wind_speed_10m: number;
+  wind_speed_mps: number | null;
+  wind_speed_10m?: number;
   road_context: string;
+  weather_risk_multiplier: number;
+  safety_note: string;
+}
+
+export interface TrafficContext {
+  source: string;
+  status: "success" | "fallback";
+  road_name: string;
+  traffic_status: "FREE_FLOW" | "SLOW" | "CONGESTED" | "UNKNOWN" | string;
+  average_speed_kmh: number | null;
+  traffic_risk_multiplier: number;
+  safety_note: string;
+}
+
+export interface EVChargingStationContext {
+  source: string;
+  status: "success" | "fallback";
+  nearest_station: {
+    name: string;
+    distance_km: number;
+    available_chargers: number | null;
+  };
   safety_note: string;
 }
 
@@ -108,11 +136,27 @@ export interface SafetyResult {
   base_risk_score: number;
   adjusted_risk_score: number;
   braking_multiplier: number;
+  weather_risk_multiplier: number;
+  traffic_risk_multiplier: number;
   summary: string;
   scene: Scene;
   evidence: Evidence;
   weather: WeatherContext;
+  traffic: TrafficContext;
+  ev_charging_station: EVChargingStationContext | null;
   vehicle_info: VehicleInfo;
+  risk_analysis: {
+    base_risk_score: number;
+    adjusted_risk_score: number;
+    risk_score: number;
+    risk_level: RiskLevel;
+    braking_multiplier: number;
+    weather_risk_multiplier: number;
+    traffic_risk_multiplier: number;
+    distance_m: number;
+    ttc_sec: number;
+    reasons: string[];
+  };
   gemini: GeminiBriefing;
   reasoning: string[];
   recommendations: string[];

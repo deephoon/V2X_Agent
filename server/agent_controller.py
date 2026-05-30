@@ -3,6 +3,8 @@ from mcp_tools.risk_analysis_tool import analyze_risk
 from mcp_tools.network_qos_tool import analyze_network_qos
 from mcp_tools.weather_context_tool import get_weather_context
 from mcp_tools.vehicle_info_tool import get_vehicle_info
+from mcp_tools.road_traffic_context_tool import get_road_traffic_context
+from mcp_tools.ev_charging_station_tool import get_nearest_ev_charging_station
 from server.gemini_briefing_agent import generate_gemini_briefing, generate_chat_response
 
 
@@ -21,24 +23,48 @@ def run_agent(request: dict) -> dict:
     vehicle_info = get_vehicle_info(vin)
     _log_tool_result("VehicleInfoTool", vehicle_info)
 
+    loc = payload.get("location", {})
+    lat = loc.get("lat", 0.0)
+    lon = loc.get("lon", 0.0)
+
+    print("[MCP] Tool Called: WeatherContextTool", flush=True)
+    weather_result = get_weather_context(lat, lon)
+    _log_tool_result("WeatherContextTool", weather_result)
+
+    print("[MCP] Tool Called: RoadTrafficContextTool", flush=True)
+    traffic_result = get_road_traffic_context(lat, lon, payload.get("scenario_id"))
+    _log_tool_result("RoadTrafficContextTool", traffic_result)
+
     print("[MCP] Tool Called: RiskAnalysisTool", flush=True)
-    risk_result = analyze_risk(payload, vehicle_info=vehicle_info)
+    risk_result = analyze_risk(
+        payload,
+        vehicle_info=vehicle_info,
+        weather_context=weather_result,
+        traffic_context=traffic_result,
+    )
     _log_tool_result("RiskAnalysisTool", risk_result)
     
     print("[MCP] Tool Called: NetworkQoSTool", flush=True)
     network_payload = payload.get("network", {})
     qos_result = analyze_network_qos(network_payload)
     _log_tool_result("NetworkQoSTool", qos_result)
-    
-    print("[MCP] Tool Called: WeatherContextTool", flush=True)
-    loc = payload.get("location", {})
-    lat = loc.get("lat", 0.0)
-    lon = loc.get("lon", 0.0)
-    weather_result = get_weather_context(lat, lon)
-    _log_tool_result("WeatherContextTool", weather_result)
+
+    ev_charging_station = None
+    if risk_result.get("risk_level") == "HIGH":
+        print("[MCP] Tool Called: EVChargingStationTool", flush=True)
+        ev_charging_station = get_nearest_ev_charging_station(lat, lon)
+        _log_tool_result("EVChargingStationTool", ev_charging_station)
     
     print("[AGENT] Calling Gemini Briefing Agent", flush=True)
-    gemini_result = generate_gemini_briefing(payload, risk_result, qos_result, weather_result, vehicle_info)
+    gemini_result = generate_gemini_briefing(
+        payload,
+        risk_result,
+        qos_result,
+        weather_result,
+        vehicle_info,
+        traffic_result,
+        ev_charging_station,
+    )
     
     print("[AGENT] Final safety briefing generated", flush=True)
     
@@ -54,6 +80,13 @@ def run_agent(request: dict) -> dict:
     weather_status = weather_result.get("weather_status")
     if weather_status in ["RAIN_RISK", "WIND_RISK"]:
         recommendations.append(weather_result.get("safety_note"))
+
+    traffic_status = traffic_result.get("traffic_status")
+    if traffic_status in ["SLOW", "CONGESTED"]:
+        recommendations.append(traffic_result.get("safety_note"))
+
+    if ev_charging_station:
+        recommendations.append(ev_charging_station.get("safety_note"))
         
     # Limit to 4
     recommendations = recommendations[:4]
@@ -73,6 +106,8 @@ def run_agent(request: dict) -> dict:
             "base_risk_score": risk_result.get("base_risk_score"),
             "adjusted_risk_score": risk_result.get("adjusted_risk_score"),
             "braking_multiplier": risk_result.get("braking_multiplier"),
+            "weather_risk_multiplier": risk_result.get("weather_risk_multiplier"),
+            "traffic_risk_multiplier": risk_result.get("traffic_risk_multiplier"),
             "summary": gemini_result.get("summary"),
             "scene": {
                 "ego": ego,
@@ -93,18 +128,28 @@ def run_agent(request: dict) -> dict:
                 "latency_ms": qos_result.get("latency_ms"),
                 "packet_loss": qos_result.get("packet_loss"),
                 "rssi_dbm": net.get("rssi_dbm"),
-                "message_age_ms": qos_result.get("message_age_ms")
+                "message_age_ms": qos_result.get("message_age_ms"),
+                "base_risk_score": risk_result.get("base_risk_score"),
+                "adjusted_risk_score": risk_result.get("adjusted_risk_score"),
+                "braking_multiplier": risk_result.get("braking_multiplier"),
+                "weather_risk_multiplier": risk_result.get("weather_risk_multiplier"),
+                "traffic_risk_multiplier": risk_result.get("traffic_risk_multiplier"),
             },
             "weather": weather_result,
+            "traffic": traffic_result,
+            "ev_charging_station": ev_charging_station,
             "vehicle_info": vehicle_info,
+            "risk_analysis": risk_result,
             "gemini": gemini_result,
             "reasoning": risk_result.get("reasons"),
             "recommendations": recommendations,
             "used_tools": [
                 "VehicleInfoTool",
+                "WeatherContextTool",
+                "RoadTrafficContextTool",
                 "RiskAnalysisTool",
                 "NetworkQoSTool",
-                "WeatherContextTool",
+                *([] if ev_charging_station is None else ["EVChargingStationTool"]),
                 "GeminiBriefingAgent"
             ]
         }

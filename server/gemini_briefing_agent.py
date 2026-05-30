@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import time
+from functools import lru_cache
 
 from dotenv import load_dotenv
 
@@ -11,6 +13,88 @@ FALLBACK_BRIEFING = (
     "현재 상황 브리핑을 생성할 수 없습니다. 시스템 경고와 권장 조치를 우선 확인하고 "
     "안전하게 운전하세요."
 )
+
+_RATE_LIMIT_BRIEFING = (
+    "현재 Gemini API 무료 티어 한도 초과(Rate Limit)로 AI 통신망 응답이 지연되고 있습니다. "
+    "안전을 위해 기본 자율주행 모드를 유지합니다."
+)
+_OVERLOAD_BRIEFING = (
+    "현재 Gemini API 서버 과부하로 AI 통신망 응답이 지연되고 있습니다. "
+    "안전을 위해 기본 자율주행 모드를 유지합니다."
+)
+_UNKNOWN_BRIEFING = (
+    "통신 상태가 불안정하여 자체 로컬 데이터로 상황을 판단했습니다. 전방을 주의 깊게 살피세요."
+)
+
+
+def _classify_error(e: Exception) -> str:
+    code = getattr(e, "code", None) or getattr(e, "status_code", None)
+    msg = str(e).lower()
+    if code == 429 or "resource_exhausted" in msg or "quota" in msg or "rate limit" in msg:
+        return "rate_limit"
+    if code in (500, 502, 503, 504) or "unavailable" in msg or "overload" in msg:
+        return "overload"
+    return "unknown"
+
+
+def _error_briefing(kind: str) -> str:
+    if kind == "rate_limit":
+        return _RATE_LIMIT_BRIEFING
+    if kind == "overload":
+        return _OVERLOAD_BRIEFING
+    return _UNKNOWN_BRIEFING
+
+
+@lru_cache(maxsize=1)
+def _get_client():
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key or api_key == "your_gemini_api_key_here":
+        return None
+    from google import genai
+
+    return genai.Client(api_key=api_key)
+
+
+def _generate_json(prompt: str, model_name: str, max_tokens: int = 512, temperature: float = 0.4):
+    """Call Gemini with JSON mode + 1 retry on transient errors. Returns parsed dict or raises."""
+    client = _get_client()
+    if client is None:
+        raise RuntimeError("GEMINI_API_KEY not configured")
+
+    from google.genai import types
+
+    config_kwargs = {
+        "response_mime_type": "application/json",
+        "temperature": temperature,
+        "max_output_tokens": max_tokens,
+    }
+    # Disable thinking on 2.5 models for faster, deterministic real-time responses.
+    if "2.5" in model_name:
+        try:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        except Exception:
+            pass
+    config = types.GenerateContentConfig(**config_kwargs)
+
+    last_exc = None
+    for attempt in range(2):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=config,
+            )
+            text = _strip_code_fence(response.text or "")
+            if not text:
+                raise ValueError("empty Gemini response")
+            return json.loads(text)
+        except Exception as e:
+            last_exc = e
+            if _classify_error(e) == "overload" and attempt == 0:
+                time.sleep(0.8)
+                continue
+            raise
+    raise last_exc  # unreachable
 
 
 def _fallback_immediate(risk_level: str) -> str:
@@ -26,14 +110,21 @@ def _fallback_reasoning(payload: dict, risk_result: dict, qos_result: dict, weat
     return f"전방 {risk_result.get('distance_m')}m {obj.get('object_type')} 감지 (TTC {risk_result.get('ttc_sec')}s) 및 로컬 센서 크로스체크 완료"
 
 
-def _fallback_payload(model_name: str, payload: dict, risk_result, qos_result, weather_result) -> dict:
+def _fallback_payload(
+    model_name: str,
+    payload: dict,
+    risk_result,
+    qos_result,
+    weather_result,
+    error_kind: str = "unknown",
+) -> dict:
     return {
         "source": "fallback",
         "model": model_name or "none",
         "summary": FALLBACK_SUMMARY,
         "immediate_action": _fallback_immediate(risk_result.get("risk_level", "LOW")),
         "agent_reasoning": _fallback_reasoning(payload, risk_result, qos_result, weather_result),
-        "driver_briefing": "통신 상태가 불안정하여 자체 로컬 데이터로 상황을 판단했습니다. 전방을 주의 깊게 살피세요.",
+        "driver_briefing": _error_briefing(error_kind),
         "proactive_suggestion": "시스템 수동 조작으로 전환하시겠습니까?",
     }
 
@@ -52,6 +143,8 @@ def generate_gemini_briefing(
     qos_result: dict,
     weather_result: dict,
     vehicle_info: dict,
+    traffic_result: dict | None = None,
+    ev_charging_station: dict | None = None,
 ) -> dict:
     api_key = os.getenv("GEMINI_API_KEY")
     model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
@@ -84,6 +177,11 @@ def generate_gemini_briefing(
 [위험 분석]
 - risk_level: {risk_result.get('risk_level')}
 - risk_score: {risk_result.get('risk_score')}
+- base_risk_score: {risk_result.get('base_risk_score')}
+- adjusted_risk_score: {risk_result.get('adjusted_risk_score')}
+- braking_multiplier: {risk_result.get('braking_multiplier')}
+- weather_risk_multiplier: {risk_result.get('weather_risk_multiplier')}
+- traffic_risk_multiplier: {risk_result.get('traffic_risk_multiplier')}
 - distance_m: {risk_result.get('distance_m')}
 - ttc_sec: {risk_result.get('ttc_sec')}
 - reasons: {risk_result.get('reasons')}
@@ -112,37 +210,36 @@ def generate_gemini_briefing(
 - visibility_m: {env.get('visibility_m')}
 - weather_status: {weather_result.get('weather_status')}
 - temperature_c: {weather_result.get('temperature_c')}
+- wind_speed_mps: {weather_result.get('wind_speed_mps')}
 - safety_note: {weather_result.get('safety_note')}
+
+[교통]
+- traffic_status: {(traffic_result or {}).get('traffic_status')}
+- road_name: {(traffic_result or {}).get('road_name')}
+- average_speed_kmh: {(traffic_result or {}).get('average_speed_kmh')}
+- safety_note: {(traffic_result or {}).get('safety_note')}
 
 [차량]
 - VIN: {vehicle_info.get('vin')}
 - make/model/year: {vehicle_info.get('make')} {vehicle_info.get('model')} {vehicle_info.get('model_year')}
+- braking_profile: {vehicle_info.get('braking_profile')}
+
+[안전 정차 / 전기차 충전 후보]
+- station: {((ev_charging_station or {}).get('nearest_station') or {}).get('name')}
+- distance_km: {((ev_charging_station or {}).get('nearest_station') or {}).get('distance_km')}
+- available_chargers: {((ev_charging_station or {}).get('nearest_station') or {}).get('available_chargers')}
+- safety_note: {(ev_charging_station or {}).get('safety_note')}
 
 [위치]
 - {loc.get('name')} ({loc.get('lat')}, {loc.get('lon')})
 """.strip()
 
     try:
-        from google import genai
-
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-        )
-        text = _strip_code_fence(response.text or "")
-        if not text:
-            return _fallback_payload(model_name, payload, risk_result, qos_result, weather_result)
-
-        immediate = reasoning = voice = proactive = ""
-        try:
-            data = json.loads(text)
-            immediate = data.get("Immediate_Action", "").strip()
-            reasoning = data.get("Agent_Reasoning", "").strip()
-            voice = data.get("Voice_Briefing", "").strip()
-            proactive = data.get("Proactive_Suggestion", "").strip()
-        except json.JSONDecodeError:
-            voice = text  # treat as plain briefing
+        data = _generate_json(prompt, model_name, max_tokens=1024, temperature=0.4)
+        immediate = (data.get("Immediate_Action") or "").strip()
+        reasoning = (data.get("Agent_Reasoning") or "").strip()
+        voice = (data.get("Voice_Briefing") or "").strip()
+        proactive = (data.get("Proactive_Suggestion") or "").strip()
 
         if not immediate:
             immediate = _fallback_immediate(risk_result.get("risk_level", "LOW"))
@@ -163,8 +260,9 @@ def generate_gemini_briefing(
             "proactive_suggestion": proactive,
         }
     except Exception as e:
-        print(f"[Gemini] fallback due to error: {e}", flush=True)
-        return _fallback_payload(model_name, payload, risk_result, qos_result, weather_result)
+        kind = _classify_error(e)
+        print(f"[Gemini] briefing fallback ({kind}): {e}", flush=True)
+        return _fallback_payload(model_name, payload, risk_result, qos_result, weather_result, error_kind=kind)
 
 
 def generate_chat_response(message: str, current_gemini: dict, context: dict = None) -> dict:
@@ -172,10 +270,9 @@ def generate_chat_response(message: str, current_gemini: dict, context: dict = N
     model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
     if not api_key or api_key == "your_gemini_api_key_here":
-        # Fallback for chat
         return {
-            "driver_briefing": "현재 네트워크 불안정으로 AI 서버와 연결할 수 없습니다.",
-            "proactive_suggestion": "잠시 후 다시 시도하시겠습니까?"
+            "driver_briefing": "Gemini API 키가 설정되지 않아 AI 응답을 생성할 수 없습니다. 안전을 위해 기본 자율주행 모드를 유지합니다.",
+            "proactive_suggestion": "관리자에게 API 키 설정을 요청하시겠습니까?",
         }
         
     context_str = "제공된 차량 센서 및 V2X 컨텍스트 없음"
@@ -207,29 +304,15 @@ def generate_chat_response(message: str, current_gemini: dict, context: dict = N
 {message}
 """
     try:
-        from google import genai
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-        )
-        text = _strip_code_fence(response.text or "")
-        
-        try:
-            data = json.loads(text)
-            voice = data.get("driver_briefing", "").strip()
-            proactive = data.get("proactive_suggestion", "").strip()
-        except json.JSONDecodeError:
-            voice = text
-            proactive = ""
-
+        data = _generate_json(prompt, model_name, max_tokens=384, temperature=0.5)
         return {
-            "driver_briefing": voice,
-            "proactive_suggestion": proactive
+            "driver_briefing": (data.get("driver_briefing") or "").strip(),
+            "proactive_suggestion": (data.get("proactive_suggestion") or "").strip(),
         }
     except Exception as e:
-        print(f"[Gemini] Chat fallback due to error: {e}", flush=True)
+        kind = _classify_error(e)
+        print(f"[Gemini] chat fallback ({kind}): {e}", flush=True)
         return {
-            "driver_briefing": "현재 네트워크 트래픽 초과로(API Limit) 인해 AI 통신망 응답이 지연되고 있습니다. 안전을 위해 기본 자율주행 모드를 유지합니다.",
-            "proactive_suggestion": "잠시 후 다시 말씀해 주시겠습니까?"
+            "driver_briefing": _error_briefing(kind),
+            "proactive_suggestion": "잠시 후 다시 말씀해 주시겠습니까?",
         }

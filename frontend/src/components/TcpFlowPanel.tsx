@@ -14,7 +14,7 @@ const NODES: { label: string; sub: string; tcp?: boolean }[] = [
   { label: "Python TCP Client", sub: "socket.connect", tcp: true },
   { label: "Python TCP Server", sub: "socket.accept", tcp: true },
   { label: "AI Agent Controller", sub: "server-side" },
-  { label: "MCP Tools", sub: "Vehicle · Risk · QoS · Weather" },
+  { label: "MCP Tools", sub: "Vehicle · Weather · Traffic · Risk · QoS · EV" },
   { label: "Gemini", sub: "briefing or fallback" },
   { label: "TCP Response", sub: "JSON + <END>", tcp: true },
   { label: "React UI", sub: "render result" },

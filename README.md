@@ -1,400 +1,727 @@
 # V2X Safety Agent
 
-V2X Safety Agent는 숭실대학교 데이터통신 연구 과제 제출을 위해 구현한 **TCP/IP 기반 차량용 지능형 안전 서비스**입니다. React Cockpit UI, FastAPI HTTP-to-TCP Bridge, Python TCP Client/Server, Agent Controller, MCP Tool 구조, 외부 API fallback, Gemini 기반 브리핑을 결합하여 실제 실행 가능한 end-to-end 시스템으로 구성했습니다.
+> **TCP/IP 기반 차량용 지능형 V2X 안전 분석 시스템**
 
-GitHub repository: <https://github.com/deephoon/V2X_Agent.git>
+V2X Safety Agent는 차량-사물 통신(V2X) 환경에서 실시간 위험을 분석하고, AI 기반 운전자 브리핑을 제공하는 end-to-end 지능형 안전 서비스입니다. React Cockpit UI, FastAPI HTTP-to-TCP Bridge, Python TCP Client/Server, Agent Controller, MCP Tool 체인, Gemini AI 대화 엔진을 결합하여 실제 실행 가능한 시스템으로 구성되어 있습니다.
 
-## 1. 프로젝트 목적
+**GitHub**: <https://github.com/deephoon/V2X_Agent.git>
 
-이 프로젝트의 핵심 목적은 브라우저 UI에서 선택한 V2X 시나리오가 실제 TCP/IP socket 통신을 거쳐 서버 내부 AI Agent와 MCP Tool 체인을 실행하고, 그 결과를 다시 React Cockpit UI에 안정적으로 표시하는 것입니다.
+---
 
-과제에서 중요한 점은 React나 FastAPI가 직접 분석을 끝내는 것이 아니라, **Python TCP Client와 Python TCP Server 사이의 실제 TCP/IP 통신**이 시스템 중심에 있어야 한다는 것입니다. 본 프로젝트는 FastAPI를 HTTP-to-TCP Bridge로만 두고, MCP Tool 호출과 AI Agent 실행은 TCP Server 내부에서 수행하도록 구조를 정리했습니다.
+## 목차
 
-핵심 시연 시나리오는 `S002 blind_spot_pedestrian`입니다. 인프라 센서가 사각지대 보행자를 감지하고, V2X 통신 품질 저하와 낮은 노면 마찰, 차량 특성을 종합하여 `HIGH` 위험으로 판단하는 상황을 보여줍니다.
+1. [프로젝트 개요](#1-프로젝트-개요)
+2. [핵심 기능](#2-핵심-기능)
+3. [기술 스택](#3-기술-스택)
+4. [시스템 아키텍처](#4-시스템-아키텍처)
+5. [TCP/IP 통신 프로토콜](#5-tcpip-통신-프로토콜)
+6. [디렉터리 구조](#6-디렉터리-구조)
+7. [모듈 상세 설명](#7-모듈-상세-설명)
+8. [MCP Tool 체인](#8-mcp-tool-체인)
+9. [위험도 분석 알고리즘](#9-위험도-분석-알고리즘)
+10. [Gemini AI 대화 엔진](#10-gemini-ai-대화-엔진)
+11. [Fallback 전략](#11-fallback-전략)
+12. [시나리오 데이터](#12-시나리오-데이터)
+13. [실행 방법](#13-실행-방법)
+14. [테스트](#14-테스트)
+15. [시연 시나리오: S002](#15-시연-시나리오-s002)
+16. [알려진 한계](#16-알려진-한계)
 
-## 2. 지금까지 진행한 안정화 내용
+---
 
-### 2.1 TCP response 안정화
+## 1. 프로젝트 개요
 
-기존 문제 가능성은 TCP stream 특성상 request 또는 response JSON이 한 번의 `recv()`로 전부 도착하지 않는 것이었습니다. 이 경우 JSON 일부만 읽고 `JSONDecodeError`가 발생하거나, client가 response 종료 시점을 알 수 없어 대기/실패할 수 있습니다.
+V2X Safety Agent의 목적은 V2X 인프라 센서가 감지한 사각지대 보행자, 교차 교통 차량, 통신 품질 저하 등의 위험 상황을 **실시간으로 분석**하고, 그 결과를 운전자에게 **설명 가능한 AI(XAI) 브리핑**으로 전달하는 것입니다.
 
-이를 해결하기 위해 공통 TCP protocol module인 `tcp_protocol.py`를 추가했습니다.
+시스템의 모든 분석 요청은 **Python TCP Socket 통신**을 경유합니다. React UI가 직접 MCP Tool이나 Gemini를 호출하지 않으며, FastAPI는 HTTP 요청을 TCP 요청으로 변환하는 브릿지 역할만 수행합니다. 실제 AI Agent 로직과 MCP Tool 호출은 TCP Server 내부에서 실행됩니다.
 
-- `recv_until_marker(sock, marker="<END>")`
-  - socket에서 chunk를 반복 수신합니다.
-  - `<END>` marker가 올 때까지 bytes buffer에 누적합니다.
-  - UTF-8 문자가 chunk 경계에서 잘리는 상황을 피하기 위해 bytes 기준으로 marker를 찾은 뒤 decode합니다.
-- `send_json_with_marker(sock, payload, marker="<END>")`
-  - `json.dumps(payload, ensure_ascii=False)`로 직렬화합니다.
-  - response에 한글이 포함되어도 사람이 읽을 수 있는 JSON으로 유지합니다.
-  - `socket.sendall()`을 사용해 전체 buffer를 전송합니다.
-- `recv_json_with_marker(sock, marker="<END>")`
-  - marker까지 수신한 raw JSON을 `json.loads()`로 파싱합니다.
-  - `JSONDecodeError` 발생 시 raw preview 500자를 로그에 남깁니다.
+### 주요 흐름
 
-Client와 Server 모두 이 공통 유틸을 사용하도록 변경했습니다.
+```
+사용자가 시나리오 선택 → React UI → FastAPI Bridge → TCP Client → TCP Server
+→ Agent Controller → MCP Tool 체인 → Gemini Briefing → TCP Response → React UI 렌더링
+```
 
-### 2.2 TCP Server 안정화
+---
 
-`server/tcp_server.py`는 다음과 같이 안정화했습니다.
+## 2. 핵심 기능
 
-- `127.0.0.1:9000`에서 계속 listen합니다.
-- 연결마다 socket timeout을 설정합니다.
-- request 수신 시 `<END>` marker가 올 때까지 누적합니다.
-- 요청 처리 중 예외가 발생해도 서버 프로세스가 죽지 않고 JSON error response를 반환합니다.
-- response도 반드시 `JSON + <END>`로 전송합니다.
-- 한 번 요청 후 종료하지 않고 `while True`로 여러 요청을 계속 처리합니다.
-- 환경변수 `TCP_SERVER_HOST`, `TCP_SERVER_PORT`를 지원해 포트 충돌 시 테스트 포트를 쉽게 바꿀 수 있습니다.
+| 기능 | 설명 |
+|------|------|
+| **다중 MCP Tool 체인** | 차량 정보, 날씨, 교통, 위험도, 네트워크 QoS, EV 충전소 등 7개 Tool을 순차적으로 호출하여 종합 분석 |
+| **다단계 위험도 분석** | TTC, 거리, 객체 유형, 통신 상태 기반 base score 산출 후 차량·날씨·교통 보정 계수를 곱한 adjusted score로 최종 판정 |
+| **Gemini AI XAI 브리핑** | 분석 결과를 종합하여 운전자에게 즉각 조치, 판단 근거, 음성 브리핑, 능동적 제안을 한국어로 생성 |
+| **운전자-AI 실시간 대화** | 분석 이후 운전자가 AI에게 추가 질문·응답할 수 있는 TCP 경유 채팅 기능 |
+| **TTS 음성 출력** | Web Speech API로 AI 브리핑을 한국어 음성으로 자동 읽어줌 |
+| **차량 레이더 뷰** | 자차와 감지 객체의 상대 위치를 실시간 시각화 |
+| **TCP 통신 안정성** | `<END>` marker 기반 message boundary 처리로 partial recv 문제 해결 |
+| **전 계층 Fallback** | 외부 API 실패, Gemini 호출 실패, TCP 오류 시에도 시스템이 안정적으로 동작 |
+| **국내 공개 API 확장 구조** | 기상청, 한국도로공사, 에어코리아 등 API Key만 설정하면 실제 데이터로 전환 가능 |
 
-### 2.3 FastAPI Bridge 안정화
+---
 
-`backend/api_bridge.py`는 HTTP-to-TCP Bridge 역할만 하도록 유지했습니다.
+## 3. 기술 스택
 
-- `GET /api/health`
-  - FastAPI Bridge 상태 확인용 endpoint입니다.
-- `GET /api/scenarios`
-  - CSV 기반 시나리오 목록을 React UI에 제공합니다.
-- `POST /api/analyze`
-  - 반드시 `client.tcp_client.send_v2x_request()`를 호출합니다.
-  - FastAPI가 MCP Tool 또는 Gemini를 직접 호출하지 않습니다.
-  - TCP round trip 시간을 `tcp_roundtrip_ms`로 측정합니다.
-  - TCP Server 미실행, timeout, invalid JSON, server-side error를 React가 이해할 수 있는 JSON error로 변환합니다.
-- CORS는 React dev server인 `localhost:5173`, `127.0.0.1:5173`을 허용합니다.
+### Backend (Python)
 
-### 2.4 Agent Controller 실행 순서 안정화
+| 구성 요소 | 기술 |
+|-----------|------|
+| TCP Server | Python `socket` (순수 TCP/IP) |
+| HTTP Bridge | FastAPI + Uvicorn |
+| AI Agent | Google Gemini API (`google-genai`) |
+| 외부 API 호출 | `requests` |
+| 데이터 처리 | `pandas` |
+| 환경변수 관리 | `python-dotenv` |
+| 스키마 검증 | `pydantic` |
+| 테스트 | `pytest` |
 
-`server/agent_controller.py`의 Tool 호출 순서를 과제 요구 구조에 맞게 정리했습니다.
+### Frontend (TypeScript)
 
-1. `VehicleInfoTool`
-2. `RiskAnalysisTool`
-3. `NetworkQoSTool`
-4. `WeatherContextTool`
-5. `GeminiBriefingAgent`
-6. recommendations 생성
-7. 최종 TCP response JSON 반환
+| 구성 요소 | 기술 |
+|-----------|------|
+| Framework | React 19 |
+| Build Tool | Vite 8 |
+| 언어 | TypeScript 6 |
+| 아이콘 | Lucide React |
+| TTS | Web Speech API |
+| 스타일링 | Vanilla CSS (커스텀 디자인 시스템) |
 
-VehicleInfoTool을 RiskAnalysisTool보다 먼저 호출하는 이유는 차량의 conservative braking multiplier를 위험도 계산에 반영해야 하기 때문입니다.
+---
 
-서버 로그도 시연에 바로 사용할 수 있도록 명확히 남깁니다.
+## 4. 시스템 아키텍처
 
-```text
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                         React Cockpit UI                            │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐  │
+│  │ Scenario │ │ XAI HUD  │ │ Evidence │ │ MCP      │ │ TCP Flow │  │
+│  │ Panel    │ │ Panel    │ │ Grid     │ │ Timeline │ │ Panel    │  │
+│  └──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘  │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐  │
+│  │ Weather  │ │ Traffic  │ │ EV       │ │ Vehicle  │ │ Radar    │  │
+│  │ Card     │ │ Card     │ │ Charging │ │ Info     │ │ View     │  │
+│  └──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘  │
+└────────────────────────────┬────────────────────────────────────────┘
+                             │ HTTP (fetch)
+                             ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                    FastAPI HTTP-to-TCP Bridge                        │
+│  GET /api/health  │  GET /api/scenarios  │  POST /api/analyze       │
+│                   │                      │  POST /api/chat          │
+└────────────────────────────┬────────────────────────────────────────┘
+                             │ TCP Socket (JSON + <END> marker)
+                             ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                      Python TCP Server (9000)                       │
+│                              │                                      │
+│                     Agent Controller                                │
+│                              │                                      │
+│  ┌───────────────────────────┼───────────────────────────────┐      │
+│  │                     MCP Tool Chain                        │      │
+│  │                                                           │      │
+│  │  1. VehicleInfoTool ──→ NHTSA vPIC API                    │      │
+│  │  2. WeatherContextTool ──→ KMA / Open-Meteo API           │      │
+│  │  3. RoadTrafficContextTool ──→ 한국도로공사 / fallback     │      │
+│  │  4. RiskAnalysisTool ──→ 위험도 계산 (TTC, 거리, 보정)    │      │
+│  │  5. NetworkQoSTool ──→ V2X QoS 평가                       │      │
+│  │  6. EVChargingStationTool ──→ HIGH일 때만 호출             │      │
+│  └───────────────────────────┼───────────────────────────────┘      │
+│                              │                                      │
+│                 Gemini Briefing Agent                                │
+│                 (XAI 운전자 브리핑 생성)                              │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 역할 분리 원칙
+
+- **React UI** — 순수 프레젠테이션 레이어. TCP/MCP/Gemini를 직접 호출하지 않음
+- **FastAPI Bridge** — HTTP ↔ TCP 프로토콜 변환만 수행
+- **TCP Client** — `socket.connect()` → `sendall(JSON + <END>)` → `recv` 루프
+- **TCP Server** — TCP 요청 수신 → Agent Controller 실행 → TCP 응답 전송
+- **Agent Controller** — MCP Tool 호출 순서 오케스트레이션
+- **MCP Tools** — 각각 독립된 Python 모듈. 외부 API 호출 또는 내부 계산 수행
+- **Gemini Agent** — MCP Tool 결과를 종합하여 AI 브리핑 생성
+
+---
+
+## 5. TCP/IP 통신 프로토콜
+
+### Message Boundary 처리
+
+TCP는 stream protocol이므로 단일 `recv()` 호출로 전체 메시지를 수신할 수 없습니다. 이 문제를 해결하기 위해 공통 프로토콜 모듈 `tcp_protocol.py`를 도입했습니다.
+
+**프로토콜 규격:**
+
+```
+[JSON payload bytes][<END>]
+```
+
+- 모든 요청과 응답은 `JSON + <END>` marker로 구분됩니다
+- `ensure_ascii=False`로 직렬화하여 한글이 포함된 JSON도 가독성 있게 전송합니다
+- `socket.sendall()`로 전체 buffer를 한번에 전송합니다
+
+**핵심 함수 3개:**
+
+| 함수 | 역할 |
+|------|------|
+| `recv_until_marker()` | bytes 기준으로 `<END>` marker가 올 때까지 chunk를 누적 수신. UTF-8 문자가 chunk 경계에서 잘리는 문제 방지 |
+| `send_json_with_marker()` | dict → JSON 직렬화 → `<END>` 부착 → `sendall()` |
+| `recv_json_with_marker()` | marker까지 수신 후 `json.loads()` 파싱. 실패 시 raw 500자를 로그에 기록 |
+
+### 통신 흐름 상세
+
+```
+React UI
+  → POST /api/analyze { scenario_id: "S002" }
+FastAPI Bridge
+  → TCP Client: socket.connect(127.0.0.1:9000)
+  → sendall(JSON_REQUEST + "<END>")
+TCP Server
+  → recv loop until "<END>"
+  → json.loads() → Agent Controller 실행
+  → sendall(JSON_RESPONSE + "<END>")
+TCP Client
+  → recv loop until "<END>"
+  → json.loads()
+FastAPI Bridge
+  → HTTP JSON Response (+ tcp_roundtrip_ms 측정값 포함)
+React UI
+  → Cockpit 렌더링
+```
+
+### 요청/응답 메시지 구조
+
+**분석 요청 (V2X_SAFETY_REQUEST):**
+
+```json
+{
+  "type": "V2X_SAFETY_REQUEST",
+  "request_id": "REQ-S002",
+  "timestamp": "2026-05-30T14:00:00Z",
+  "vehicle_id": "EGO-001",
+  "payload": {
+    "scenario_id": "S002",
+    "scenario_name": "blind_spot_pedestrian",
+    "ego": { "speed_mps": 12.5, "accel_mps2": -1.2, "heading_deg": 0 },
+    "object": { "object_id": "PED-001", "object_type": "pedestrian", "x": 18, "y": 3, ... },
+    "network": { "latency_ms": 120, "packet_loss": 0.048, ... },
+    "environment": { "road_friction": 0.3, "visibility_m": 50 },
+    "vehicle": { "vin": "1HGCM82633A004352" },
+    "location": { "lat": 37.4963, "lon": 126.9572, "name": "Soongsil University" }
+  }
+}
+```
+
+**채팅 요청 (V2X_CHAT_REQUEST):**
+
+```json
+{
+  "type": "V2X_CHAT_REQUEST",
+  "request_id": "chat_1717059600000",
+  "payload": {
+    "message": "네, 감속해 주세요",
+    "current_gemini": { "driver_briefing": "...", "proactive_suggestion": "..." },
+    "context": { ... }
+  }
+}
+```
+
+---
+
+## 6. 디렉터리 구조
+
+```
+v2x-safety-agent/
+├── backend/                          # FastAPI HTTP-to-TCP Bridge
+│   ├── api_bridge.py                 #   /api/health, /api/scenarios, /api/analyze, /api/chat
+│   └── schemas.py                    #   Pydantic 요청 스키마 (AnalyzeRequest, ChatRequest)
+│
+├── client/                           # Python TCP Client
+│   ├── scenario_loader.py            #   CSV → dict payload 변환
+│   └── tcp_client.py                 #   send_v2x_request(), send_chat_request()
+│
+├── data/
+│   └── v2x_scenarios.csv             # 시나리오 데이터 (5개 시나리오)
+│
+├── frontend/                         # React Vite TypeScript 앱
+│   └── src/
+│       ├── api/v2xApi.ts             #   FastAPI Bridge HTTP 클라이언트
+│       ├── components/               #   13개 UI 컴포넌트
+│       │   ├── CockpitHeader.tsx      #     상단 헤더 (Bridge 연결 상태)
+│       │   ├── ScenarioPanel.tsx       #     시나리오 선택 + TCP 설정 + Analyze 버튼
+│       │   ├── XaiHudPanel.tsx         #     XAI HUD (위험도, AI 브리핑, 채팅, TTS)
+│       │   ├── VehicleRadarView.tsx    #     자차-객체 상대 위치 레이더 뷰
+│       │   ├── EvidenceGrid.tsx        #     증거 지표 그리드 (TTC, 거리, 통신 등)
+│       │   ├── GeminiBriefingCard.tsx   #     Gemini 브리핑 카드
+│       │   ├── WeatherCard.tsx         #     날씨 컨텍스트 카드
+│       │   ├── TrafficContextCard.tsx   #     교통 컨텍스트 카드
+│       │   ├── EVChargingStationCard.tsx #    EV 충전소/안전 정차 카드
+│       │   ├── VehicleInfoCard.tsx      #     차량 정보 + 제동 프로필 카드
+│       │   ├── RecommendedActions.tsx   #     권장 조치 목록
+│       │   ├── McpTimeline.tsx         #     MCP Tool 호출 순서 타임라인
+│       │   └── TcpFlowPanel.tsx        #     TCP 통신 흐름 시각화
+│       ├── styles/globals.css         #   전체 CSS 디자인 시스템
+│       └── types/v2x.ts              #   TypeScript 타입 정의 (225줄)
+│
+├── mcp_tools/                        # MCP Tool 모듈
+│   ├── vehicle_info_tool.py          #   NHTSA vPIC VIN 디코딩 + 제동 프로필 추정
+│   ├── weather_context_tool.py       #   KMA → Open-Meteo → fallback 날씨 조회
+│   ├── road_traffic_context_tool.py  #   한국도로공사/MOLIT/TOPIS → fallback 교통 조회
+│   ├── risk_analysis_tool.py         #   다단계 위험도 계산 (base + adjusted)
+│   ├── network_qos_tool.py           #   V2X 통신 품질 평가
+│   ├── ev_charging_station_tool.py   #   전기차 충전소/안전 정차 지점 조회
+│   └── air_quality_context_tool.py   #   대기질 조회 (확장 후보)
+│
+├── server/                           # TCP Server + Agent
+│   ├── tcp_server.py                 #   TCP 소켓 서버 (127.0.0.1:9000)
+│   ├── agent_controller.py           #   MCP Tool 오케스트레이션 + 응답 구성
+│   └── gemini_briefing_agent.py      #   Gemini API 호출 + XAI 브리핑 생성 + 채팅
+│
+├── tests/                            # pytest 테스트
+│   ├── test_risk_analysis.py         #   위험도 계산 검증
+│   ├── test_vehicle_info_tool.py     #   VIN 디코딩 fallback 검증
+│   ├── test_tcp_protocol.py          #   TCP marker 프로토콜 검증
+│   └── test_public_api_tools.py      #   날씨/교통/EV/대기질 fallback 검증
+│
+├── tcp_protocol.py                   # 공통 TCP 프로토콜 (JSON + <END> marker)
+├── requirements.txt                  # Python 의존성
+├── .env.example                      # 환경변수 템플릿
+└── .gitignore
+```
+
+---
+
+## 7. 모듈 상세 설명
+
+### 7.1 TCP Server (`server/tcp_server.py`)
+
+- `127.0.0.1:9000`에서 TCP 연결을 대기합니다
+- 연결마다 30초 socket timeout을 설정합니다
+- 요청 type에 따라 `V2X_SAFETY_REQUEST`는 `run_agent()`, `V2X_CHAT_REQUEST`는 `run_agent_chat()`을 호출합니다
+- 예외 발생 시에도 서버 프로세스가 종료되지 않고 JSON error response를 반환합니다
+- `SO_REUSEADDR` 옵션으로 포트 재사용을 허용합니다
+- `TCP_SERVER_HOST`, `TCP_SERVER_PORT` 환경변수로 바인딩 주소를 변경할 수 있습니다
+
+### 7.2 FastAPI Bridge (`backend/api_bridge.py`)
+
+HTTP-to-TCP 프로토콜 변환 역할만 수행합니다. Bridge가 MCP Tool이나 Gemini를 직접 호출하지 않습니다.
+
+| Endpoint | 메서드 | 역할 |
+|----------|--------|------|
+| `/api/health` | GET | Bridge 상태 확인 |
+| `/api/scenarios` | GET | CSV 기반 시나리오 목록 조회 |
+| `/api/analyze` | POST | TCP Client를 통해 분석 요청 전송 + 응답 반환 |
+| `/api/chat` | POST | TCP Client를 통해 채팅 요청 전송 + 응답 반환 |
+
+- TCP round trip 시간을 `tcp_roundtrip_ms`로 측정하여 응답에 포함합니다
+- `ConnectionRefusedError`, `socket.timeout`, `JSONDecodeError` 등 예외별로 React가 이해할 수 있는 구조화된 에러 JSON을 반환합니다
+- CORS는 `localhost:5173`, `127.0.0.1:5173`을 허용합니다
+
+### 7.3 TCP Client (`client/tcp_client.py`)
+
+- `send_v2x_request()`: 시나리오 ID → CSV 로드 → TCP 요청 구성 → socket 연결 → 전송 → 응답 수신
+- `send_chat_request()`: 채팅 메시지 + 현재 Gemini 상태 + 컨텍스트 → TCP 요청 전송 → 응답 수신
+- `build_v2x_request()`: CSV 데이터를 표준 TCP 요청 JSON 구조로 변환
+
+### 7.4 Scenario Loader (`client/scenario_loader.py`)
+
+`data/v2x_scenarios.csv`에서 시나리오 데이터를 로드하고, TCP 요청에 필요한 구조화된 dict로 변환합니다.
+
+변환 결과에는 `ego` (자차 상태), `object` (감지 객체), `network` (V2X 통신), `environment` (도로 환경), `vehicle` (VIN), `location` (위치) 정보가 포함됩니다.
+
+### 7.5 Agent Controller (`server/agent_controller.py`)
+
+MCP Tool의 호출 순서를 관리하고 최종 TCP 응답 JSON을 구성합니다.
+
+**분석 실행 순서 (`run_agent`):**
+
+```
+1. VehicleInfoTool       → 차량 정보 + 제동 프로필
+2. WeatherContextTool    → 날씨 + weather_risk_multiplier
+3. RoadTrafficContextTool → 교통 + traffic_risk_multiplier
+4. RiskAnalysisTool      → 위험도 계산 (위 3개 Tool 결과를 입력으로 받음)
+5. NetworkQoSTool        → V2X 통신 품질 평가
+6. EVChargingStationTool → risk_level이 HIGH일 때만 호출
+7. GeminiBriefingAgent   → XAI 운전자 브리핑 생성
+8. Recommendations 생성  → 위험도, QoS, 날씨, 교통 기반 최대 4개
+```
+
+> VehicleInfoTool, WeatherContextTool, RoadTrafficContextTool을 RiskAnalysisTool보다 먼저 호출하는 이유: 제동거리 보정 계수, 날씨 위험 보정 계수, 교통 위험 보정 계수를 위험도 계산에 반영해야 하기 때문입니다.
+
+**채팅 실행 (`run_agent_chat`):**
+
+운전자 메시지 + 현재 AI 상태 + 센서 컨텍스트를 Gemini에 전달하여 대화 응답을 생성합니다.
+
+**서버 로그 출력 예시:**
+
+```
 [AGENT] Start V2X Safety Analysis
 [MCP] Tool Called: VehicleInfoTool
-[MCP] VehicleInfoTool Result: ...
-[MCP] Tool Called: RiskAnalysisTool
-[MCP] RiskAnalysisTool Result: ...
-[MCP] Tool Called: NetworkQoSTool
-[MCP] NetworkQoSTool Result: ...
+[MCP] VehicleInfoTool Result: { ... }
 [MCP] Tool Called: WeatherContextTool
-[MCP] WeatherContextTool Result: ...
+[MCP] WeatherContextTool Result: { ... }
+[MCP] Tool Called: RoadTrafficContextTool
+[MCP] RoadTrafficContextTool Result: { ... }
+[MCP] Tool Called: RiskAnalysisTool
+[MCP] RiskAnalysisTool Result: { ... }
+[MCP] Tool Called: NetworkQoSTool
+[MCP] NetworkQoSTool Result: { ... }
+[MCP] Tool Called: EVChargingStationTool
+[MCP] EVChargingStationTool Result: { ... }
 [AGENT] Calling Gemini Briefing Agent
 [AGENT] Final safety briefing generated
 ```
 
-### 2.5 VehicleInfoTool 안정화
+### 7.6 React Cockpit UI (`frontend/`)
 
-`mcp_tools/vehicle_info_tool.py`는 NHTSA vPIC API를 호출해 VIN 기반 차량 정보를 조회합니다. 다만 NHTSA vPIC API는 실제 제동거리, 제동 성능, 차량 중량을 항상 직접 제공하지 않습니다. 따라서 이 프로젝트에서는 정확한 물리 모델이 아니라 `vehicle_type`, `body_class`, `fuel_type` 기반의 **과제용 conservative braking profile**을 추정합니다.
+13개 컴포넌트로 구성된 차량 안전 대시보드입니다. FastAPI Bridge의 `/api/analyze`와 `/api/chat`만 호출합니다.
 
-VehicleInfoTool은 성공/실패와 관계없이 항상 다음 구조의 `braking_profile`을 반환합니다.
+| 컴포넌트 | 역할 |
+|----------|------|
+| **CockpitHeader** | 상단 헤더. FastAPI Bridge 연결 상태 표시 |
+| **ScenarioPanel** | 시나리오 목록, TCP 설정(host/port), Analyze 버튼 |
+| **XaiHudPanel** | 핵심 HUD. 위험도 레벨/점수, AI 브리핑, 채팅 UI, TTS 토글, 레이더 뷰 |
+| **VehicleRadarView** | SVG 기반 자차-객체 상대 위치 시각화 (거리, TTC 표시) |
+| **EvidenceGrid** | 증거 지표 그리드 (TTC, 거리, 가속도, 마찰계수, latency, packet loss 등) |
+| **WeatherCard** | 날씨 컨텍스트 (기온, 강수, 풍속, 위험 보정 계수) |
+| **TrafficContextCard** | 교통 컨텍스트 (도로명, 평균속도, 혼잡도, 위험 보정 계수) |
+| **EVChargingStationCard** | EV 충전소/안전 정차 후보 (HIGH 위험 시에만 표시) |
+| **VehicleInfoCard** | 차량 정보 + 제동 프로필 (category, multiplier, confidence) |
+| **GeminiBriefingCard** | Gemini 브리핑 상세 (source, model, 요약) |
+| **RecommendedActions** | 시스템 권장 조치 목록 (최대 4개) |
+| **McpTimeline** | MCP Tool 호출 순서 타임라인 시각화 |
+| **TcpFlowPanel** | TCP 통신 흐름 다이어그램 (host, port, roundtrip, request ID, status) |
+
+**XAI HUD 기능:**
+
+- 위험 수준별 glowing 애니메이션 (HIGH: 빨강, MEDIUM: 노랑, LOW: 시안)
+- base score / adjusted score / 보정 계수 실시간 표시
+- AI 브리핑 + 채팅 히스토리 (버블 UI)
+- TTS 음성 출력 on/off 토글
+- 운전자 입력 → TCP 경유 → Gemini 응답 → 채팅 히스토리 업데이트
+
+---
+
+## 8. MCP Tool 체인
+
+### 8.1 VehicleInfoTool
+
+**파일:** `mcp_tools/vehicle_info_tool.py`  
+**외부 API:** [NHTSA vPIC API](https://vpic.nhtsa.dot.gov/api/)
+
+VIN(Vehicle Identification Number)을 디코딩하여 make, model, model_year, vehicle_type, body_class, fuel_type을 조회합니다. 이 정보를 기반으로 **제동 프로필(braking profile)**을 추정합니다.
+
+**제동 프로필 분류 규칙:**
+
+| vehicle_type / body_class 키워드 | category | braking_distance_multiplier |
+|----------------------------------|----------|----------------------------|
+| TRUCK, SUV, MULTIPURPOSE | `suv_or_truck` | 1.15 |
+| BUS | `bus` | 1.25 |
+| MOTORCYCLE | `motorcycle` | 0.95 |
+| PASSENGER, SEDAN | `passenger_sedan` | 1.00 |
+| 알 수 없음 | `unknown_vehicle` | 1.10 |
+
+> **참고:** NHTSA vPIC는 실제 제동거리나 제동 성능 데이터를 직접 제공하지 않습니다. `braking_distance_multiplier`는 vehicle type/body class에서 추정한 보수적(conservative) 보정 계수입니다.
+
+API 실패 시 `status="fallback"`과 `unknown_vehicle` 기준 `1.1x` multiplier를 반환합니다.
+
+### 8.2 WeatherContextTool
+
+**파일:** `mcp_tools/weather_context_tool.py`  
+**외부 API:** 기상청(KMA) API → [Open-Meteo API](https://open-meteo.com/) → fallback
+
+**조회 우선순위:**
+1. KMA API (환경변수 `KMA_API_KEY`, `KMA_API_URL` 설정 시)
+2. Open-Meteo API (무료, API Key 불필요)
+3. Deterministic fallback
+
+**날씨 위험 보정 계수:**
+
+| 조건 | weather_status | weather_risk_multiplier |
+|------|---------------|------------------------|
+| 강수 > 0 | `RAIN_RISK` | 1.12 |
+| 풍속 ≥ 10 m/s | `WIND_RISK` | 1.08 |
+| 정상 | `NORMAL` | 1.00 |
+
+### 8.3 RoadTrafficContextTool
+
+**파일:** `mcp_tools/road_traffic_context_tool.py`  
+**외부 API:** 한국도로공사 / 국토교통부(MOLIT) / 서울 TOPIS → fallback
+
+3개 국내 교통 API 제공자를 순차적으로 시도하며, 모두 실패하거나 API Key가 없으면 시나리오별 fallback을 사용합니다.
+
+**교통 위험 보정 계수:**
+
+| 평균 속도 | traffic_status | traffic_risk_multiplier |
+|-----------|---------------|------------------------|
+| < 25 km/h | `CONGESTED` | 1.08 |
+| < 45 km/h | `SLOW` | 1.05 |
+| ≥ 45 km/h | `FREE_FLOW` | 1.00 |
+
+### 8.4 RiskAnalysisTool
+
+**파일:** `mcp_tools/risk_analysis_tool.py`
+
+위험도 분석의 핵심 모듈입니다. 자세한 알고리즘은 [9장](#9-위험도-분석-알고리즘)을 참고하세요.
+
+### 8.5 NetworkQoSTool
+
+**파일:** `mcp_tools/network_qos_tool.py`
+
+V2X 통신 품질을 평가합니다. 외부 API 호출 없이 시나리오 데이터 기반으로 판정합니다.
+
+**WARNING 발생 조건:**
+
+| 지표 | 임계값 | 의미 |
+|------|--------|------|
+| latency_ms | > 100ms | 메시지 지연 |
+| packet_loss | > 3% | 패킷 손실 |
+| message_age_ms | > 150ms | 메시지 노후 |
+
+하나라도 초과하면 `qos_status = "WARNING"`, 모두 정상이면 `"NORMAL"`.
+
+### 8.6 EVChargingStationTool
+
+**파일:** `mcp_tools/ev_charging_station_tool.py`  
+**외부 API:** 전국전기차충전소표준데이터 / 한국환경공단 API → fallback
+
+`risk_level`이 `HIGH`일 때만 Agent Controller가 호출합니다. API Key가 없으면 `Soongsil Univ EV Safe Stop` fallback을 반환합니다.
+
+### 8.7 AirQualityContextTool (확장 후보)
+
+**파일:** `mcp_tools/air_quality_context_tool.py`  
+**외부 API:** 에어코리아 실시간 대기오염정보 API → fallback
+
+현재 Agent Controller의 기본 호출 순서에는 포함되어 있지 않습니다. PM10 ≥ 80 또는 PM2.5 ≥ 35일 때 시야 저하 위험(`VISIBILITY_RISK`)을 반환하는 구조만 갖추고 있습니다.
+
+---
+
+## 9. 위험도 분석 알고리즘
+
+### 9.1 기본 계산
+
+```
+distance = √(object_x² + object_y²)
+relative_speed = max(ego_speed - object_speed, 0.1)
+TTC (Time-To-Collision) = distance / relative_speed
+```
+
+### 9.2 Base Risk Score 가산
+
+| 조건 | 가산 점수 | 근거 |
+|------|-----------|------|
+| 객체가 보행자 (`pedestrian`) | +0.25 | 취약 도로 사용자 |
+| 감지 출처가 인프라 (`infrastructure`) | +0.15 | 자차 센서 미감지 사각지대 객체 |
+| 거리 < 20m | +0.20 | 근접 위험 |
+| TTC < 3초 | +0.25 | 임박한 충돌 위험 |
+| latency > 100ms | +0.10 | V2X 메시지 지연 |
+| packet_loss > 3% | +0.10 | 패킷 손실로 정보 신뢰도 저하 |
+| message_age > 150ms | +0.10 | 수신 데이터 노후화 |
+
+`base_risk_score = min(합계, 1.0)`
+
+### 9.3 Adjusted Risk Score
+
+```
+adjusted_risk_score = min(
+  base_risk_score × braking_multiplier × weather_risk_multiplier × traffic_risk_multiplier,
+  1.0
+)
+```
+
+### 9.4 최종 위험 수준 판정
+
+| adjusted_risk_score | risk_level |
+|--------------------|------------|
+| ≥ 0.75 | **HIGH** |
+| ≥ 0.45 | **MEDIUM** |
+| < 0.45 | **LOW** |
+
+### 9.5 응답 필드
 
 ```json
 {
-  "category": "passenger_sedan",
-  "base_reaction_time_sec": 1.2,
-  "braking_distance_multiplier": 1.0,
-  "confidence": "estimated",
-  "note": "NHTSA vPIC does not provide direct braking performance. This profile is a conservative assignment multiplier for this project, estimated from vehicle type/body class."
+  "distance_m": 18.25,
+  "ttc_sec": 1.64,
+  "base_risk_score": 1.0,
+  "adjusted_risk_score": 1.0,
+  "braking_multiplier": 1.0,
+  "weather_risk_multiplier": 1.0,
+  "traffic_risk_multiplier": 1.08,
+  "risk_score": 1.0,
+  "risk_level": "HIGH",
+  "reasons": [
+    "보행자 객체가 감지됨",
+    "인프라 센서가 감지한 객체",
+    "객체와의 거리가 20m 미만 (18.25m)",
+    "TTC가 3초 미만 (1.64초)",
+    "V2X 메시지 latency가 100ms 초과 (120ms)",
+    "packet loss가 3% 초과 (4.8%)",
+    "message age가 150ms 초과 (180ms)",
+    "교통 흐름 위험 보정 계수 적용 (1.08x)"
+  ]
 }
 ```
 
-braking multiplier 규칙은 다음과 같습니다.
+---
 
-| vehicle_type/body_class | category | multiplier |
-|---|---:|---:|
-| `TRUCK`, `SUV`, `MULTIPURPOSE` 포함 | `suv_or_truck` | `1.15` |
-| `BUS` 포함 | `bus` | `1.25` |
-| `MOTORCYCLE` 포함 | `motorcycle` | `0.95` |
-| `PASSENGER`, `SEDAN` 포함 | `passenger_sedan` | `1.0` |
-| 알 수 없음 | `unknown_vehicle` | `1.1` |
+## 10. Gemini AI 대화 엔진
 
-NHTSA API 실패 시에도 `status="fallback"`과 unknown 차량 braking profile을 반환합니다.
+### 10.1 XAI 브리핑 생성 (`generate_gemini_briefing`)
 
-### 2.6 RiskAnalysisTool 안정화
+MCP Tool 결과 전체를 Gemini에 전달하여 4개 필드를 생성합니다:
 
-`mcp_tools/risk_analysis_tool.py`는 기본 위험도와 차량 보정 위험도를 분리해 반환합니다.
+| 필드 | 설명 | 예시 |
+|------|------|------|
+| `Immediate_Action` | AI가 수행한 즉각 조치 | "긴급 제동 (AEB) 개입 및 조향 보조 활성화" |
+| `Agent_Reasoning` | AI 판단 근거 1문장 | "V2X 통신 지연으로 로컬 센서 데이터를 우선 적용하여..." |
+| `Voice_Briefing` | 운전자 음성 브리핑 1~2문장 | "보행자가 접근 중입니다. 충돌 방지를 위해..." |
+| `Proactive_Suggestion` | 능동적 질문/제안 | "관제 센터에 위험 알림을 전송할까요?" |
 
-기본 계산:
+**프롬프트 설계 특징:**
 
-```text
-distance = sqrt(object_x^2 + object_y^2)
-relative_speed = max(ego_speed_mps - object_speed_mps, 0.1)
-ttc = distance / relative_speed
+- Gemini를 "차량용 초지능형 V2X Safety Agent" 페르소나로 설정
+- 단순 데이터 요약이 아니라 **능동적으로 판단하고 보고하는** 톤 지시
+- `response_mime_type: "application/json"` 으로 구조화된 JSON 응답 강제
+- Gemini 2.5 모델 사용 시 `thinking_budget=0`으로 빠른 응답 확보
+
+### 10.2 대화 모드 (`generate_chat_response`)
+
+분석 완료 후 운전자가 AI에게 추가 질문하거나 제안에 응답할 수 있습니다.
+
+```
+운전자: "네, 감속해 주세요"
+   ↓ TCP 경유
+AI: "네, 알겠습니다. 현재 30km/h로 속도를 낮춰 결빙 구간을 통과하겠습니다."
+    + "관제 센터에 위험 알림을 전송할까요?"
 ```
 
-base risk score 가산 조건:
+이전 AI 브리핑 + 운전자 응답 + 현재 센서 컨텍스트를 종합하여 자연스러운 대화를 이어갑니다.
 
-- `object_type == "pedestrian"`: `+0.25`
-- `source == "infrastructure"`: `+0.15`
-- `distance < 20`: `+0.20`
-- `ttc < 3`: `+0.25`
-- `latency_ms > 100`: `+0.10`
-- `packet_loss > 0.03`: `+0.10`
-- `message_age_ms > 150`: `+0.10`
+### 10.3 에러 분류 및 Fallback
 
-차량 보정:
+Gemini API 오류는 3가지로 분류하여 각각 다른 fallback 메시지를 제공합니다:
 
-```text
-adjusted_risk_score = min(base_risk_score * braking_distance_multiplier, 1.0)
-```
+| 분류 | 조건 | Fallback 메시지 |
+|------|------|----------------|
+| `rate_limit` | HTTP 429, quota 초과 | "Gemini API 무료 티어 한도 초과로 AI 통신망 응답이 지연..." |
+| `overload` | HTTP 5xx, 서버 과부하 | "Gemini API 서버 과부하로 AI 통신망 응답이 지연..." |
+| `unknown` | 기타 | "통신 상태가 불안정하여 자체 로컬 데이터로 상황을 판단..." |
 
-최종 `risk_level`은 adjusted score 기준입니다.
+`overload` 에러 시 0.8초 대기 후 1회 재시도합니다.
 
-- `adjusted_risk_score >= 0.75`: `HIGH`
-- `adjusted_risk_score >= 0.45`: `MEDIUM`
-- 그 외: `LOW`
+---
 
-반환 dict에는 `base_risk_score`, `adjusted_risk_score`, `braking_multiplier`, `distance_m`, `ttc_sec`, `risk_level`, `reasons`가 포함됩니다.
+## 11. Fallback 전략
 
-### 2.7 외부 API fallback 안정화
+시스템은 어떤 외부 의존성이 실패하더라도 안정적으로 동작하도록 설계되었습니다.
 
-외부 API 또는 Gemini가 실패해도 `S002` 시연은 동작해야 하므로 fallback을 유지했습니다.
+| 실패 지점 | Fallback 동작 |
+|-----------|-------------|
+| NHTSA vPIC API 실패 | `status="fallback"`, unknown 차량 기준 braking multiplier 1.1x 반환 |
+| KMA API 실패 또는 미설정 | Open-Meteo API로 자동 전환 |
+| Open-Meteo API 실패 | `status="fallback"`, 기본 안전 수칙 메시지 반환 |
+| 국내 교통 API 미설정 | 시나리오별 deterministic fallback 교통 컨텍스트 반환 |
+| EV 충전소 API 미설정 | `Soongsil Univ EV Safe Stop` fallback 반환 |
+| Gemini API Key 미설정 | Deterministic fallback 브리핑 생성 (위험 수준별 즉각 조치 + 기본 근거) |
+| Gemini API 호출 실패 | 에러 종류별 fallback 메시지 + 기본 브리핑 구조 반환 |
+| TCP Server 요청 처리 예외 | 서버 프로세스 유지, `status="error"` JSON 응답 반환 |
+| TCP Server 미실행 | FastAPI Bridge가 `tcp_server_unavailable` 에러 JSON 반환 |
+| TCP 응답 timeout | FastAPI Bridge가 `tcp_timeout` 에러 JSON 반환 |
+| TCP 응답 JSON 파싱 실패 | FastAPI Bridge가 `tcp_invalid_json` 에러 JSON 반환 |
 
-- NHTSA vPIC 실패
-  - `VehicleInfoTool`이 `status="fallback"` 반환
-  - braking profile은 unknown 차량 기준 `1.1` multiplier 반환
-- Open-Meteo 실패
-  - `WeatherContextTool`이 `status="fallback"` 반환
-  - 기본 안전 수칙 메시지 제공
-- Gemini API Key 없음 또는 호출 실패
-  - `GeminiBriefingAgent`가 `source="fallback"` 반환
-  - 운전자 브리핑과 즉각 조치 문구를 deterministic fallback으로 생성
-- TCP Server 예외
-  - 서버가 종료되지 않고 `status="error"` JSON response 반환
-- FastAPI TCP 연결 실패
-  - React가 표시할 수 있는 JSON error 반환
+---
 
-### 2.8 React UI 안정화
+## 12. 시나리오 데이터
 
-React UI는 FastAPI Bridge의 `/api/analyze`만 호출합니다. React가 TCP Server나 MCP Tool을 직접 호출하지 않습니다.
+`data/v2x_scenarios.csv`에 5개 시나리오가 정의되어 있습니다.
 
-UI에서 다음 정보를 표시하도록 타입과 렌더링을 맞췄습니다.
+| ID | 이름 | 객체 유형 | 감지 출처 | 핵심 특징 |
+|----|------|-----------|----------|-----------|
+| S001 | `normal_following` | vehicle | vehicle | 정상 차량 추종. 낮은 위험도 |
+| S002 | `blind_spot_pedestrian` | pedestrian | infrastructure | 사각지대 보행자. 높은 위험도, 통신 품질 저하 |
+| S003 | `cross_traffic_vehicle` | vehicle | infrastructure | 교차 교통 차량. 중간 위험도 |
+| S004 | `stale_v2x_message` | pedestrian | infrastructure | 극심한 통신 지연 (230ms, 7.5% loss, 320ms age) |
+| S005 | `low_confidence_object` | unknown | infrastructure | 낮은 감지 신뢰도 (0.52) |
 
-- `Risk Level`
-- `risk_score`
-- `base_risk_score`
-- `adjusted_risk_score`
-- `braking_multiplier`
-- VehicleInfoCard의 `braking_profile`
-- EvidencePanel의 TTC, Distance, Latency, Packet Loss, Message Age
-- MCP Timeline의 `VehicleInfoTool -> RiskAnalysisTool -> NetworkQoSTool -> WeatherContextTool -> GeminiBriefingAgent`
-- TCP Flow Panel의 `React -> FastAPI Bridge -> Python TCP Client -> Python TCP Server -> Agent Controller -> MCP Tools -> Gemini -> TCP Response`
+---
 
-구버전 서버가 떠 있어 새 필드가 없는 response를 받더라도 UI가 즉시 깨지지 않도록 fallback 렌더링도 추가했습니다.
+## 13. 실행 방법
 
-### 2.9 테스트 자동화
-
-`tests/` 폴더에 pytest 기반 최소 테스트를 추가했습니다.
-
-- `tests/test_risk_analysis.py`
-  - S002 입력 시 `risk_level == "HIGH"`인지 확인
-  - braking multiplier 적용 시 `adjusted_risk_score >= base_risk_score`인지 확인
-- `tests/test_vehicle_info_tool.py`
-  - NHTSA API timeout fallback에서도 `braking_profile`이 있는지 확인
-- `tests/test_tcp_protocol.py`
-  - `<END>` marker 기준으로 chunked JSON을 안정적으로 수신하는지 확인
-  - 한글이 포함된 JSON도 `send_json_with_marker`/`recv_json_with_marker` roundtrip이 되는지 확인
-
-검증 결과:
-
-```text
-python -m pytest
-4 passed
-```
-
-프론트엔드 빌드 검증:
-
-```text
-npm run build
-success
-```
-
-## 3. 과제 요구사항 대응표
-
-| 과제 요구사항 | 본 프로젝트 구현 |
-|---|---|
-| TCP/IP 기반 클라이언트-서버 통신 | `client/tcp_client.py`와 `server/tcp_server.py`의 순수 Python socket 통신 |
-| TCP/IP 통신으로 AI Agent와 상호작용 | TCP Server가 요청 수신 후 `server/agent_controller.py` 실행 |
-| MCP Tool 또는 MCP Server 구조 | `mcp_tools/`에 Tool을 독립 모듈로 분리 |
-| 2개 이상의 외부 Tool 또는 데이터 소스 | NHTSA vPIC, Open-Meteo, Gemini API |
-| 실생활 활용 가능한 지능형 서비스 | V2X 기반 사각지대 보행자 위험 분석 및 운전자 브리핑 |
-| TCP 송수신 과정 명확화 | `JSON + <END>` marker, server/client 로그, TcpFlowPanel |
-| AI Agent와 MCP Tool 원리 설명 가능 | Agent Controller 순차 호출 로그와 McpTimeline |
-| 실행 결과 명확화 | React UI에 Risk, Evidence, VehicleInfo, Weather, Gemini, TCP Flow 표시 |
-
-## 4. 전체 시스템 아키텍처
-
-```text
-React Web App
-  -> FastAPI Bridge
-  -> Python TCP Client
-  -> Python TCP Server
-  -> Agent Controller
-  -> MCP Tools
-     - VehicleInfoTool
-     - RiskAnalysisTool
-     - NetworkQoSTool
-     - WeatherContextTool
-  -> GeminiBriefingAgent
-  -> TCP Response
-  -> React Web App
-```
-
-역할 분리:
-
-- React는 UI 계층입니다.
-- FastAPI는 HTTP-to-TCP Bridge입니다.
-- Python TCP Client가 실제 socket request를 보냅니다.
-- Python TCP Server가 request를 수신하고 Agent Controller를 실행합니다.
-- Agent Controller가 MCP Tool을 호출합니다.
-- MCP Tool 결과와 Gemini/fallback 브리핑이 TCP response로 반환됩니다.
-
-## 5. TCP/IP 통신 흐름
-
-```text
-React UI
-  -> POST /api/analyze
-FastAPI Bridge
-  -> send_v2x_request()
-Python TCP Client
-  -> socket.connect(127.0.0.1:9000)
-  -> sendall(JSON + "<END>")
-Python TCP Server
-  -> recv loop until "<END>"
-  -> json.loads()
-  -> Agent Controller
-  -> sendall(JSON + "<END>")
-Python TCP Client
-  -> recv loop until "<END>"
-FastAPI Bridge
-  -> HTTP JSON response
-React UI
-  -> render cockpit result
-```
-
-TCP는 stream protocol이므로 `<END>` marker 없이는 message boundary를 안정적으로 알 수 없습니다. 본 프로젝트는 request와 response 모두 marker를 붙여 partial recv 문제를 해결합니다.
-
-## 6. 주요 디렉터리 구조
-
-```text
-v2x-safety-agent/
-├── backend/
-│   ├── api_bridge.py
-│   └── schemas.py
-├── client/
-│   ├── scenario_loader.py
-│   └── tcp_client.py
-├── data/
-│   └── v2x_scenarios.csv
-├── frontend/
-│   └── React Vite TypeScript app
-├── mcp_tools/
-│   ├── network_qos_tool.py
-│   ├── risk_analysis_tool.py
-│   ├── vehicle_info_tool.py
-│   └── weather_context_tool.py
-├── report/
-│   └── report.md
-├── server/
-│   ├── agent_controller.py
-│   ├── gemini_briefing_agent.py
-│   └── tcp_server.py
-├── tests/
-│   ├── test_risk_analysis.py
-│   ├── test_tcp_protocol.py
-│   └── test_vehicle_info_tool.py
-├── tcp_protocol.py
-├── requirements.txt
-└── README.md
-```
-
-## 7. MCP Tool 설명
-
-### VehicleInfoTool
-
-NHTSA vPIC API를 통해 VIN을 디코딩합니다. 반환 정보는 make, model, model_year, vehicle_type, body_class, fuel_type입니다. 이 정보는 단순 표시용이 아니라 RiskAnalysisTool에서 사용할 braking profile 생성에 쓰입니다.
-
-중요한 한계: NHTSA vPIC는 직접적인 제동거리 또는 제동 성능 데이터를 제공하지 않습니다. 따라서 본 프로젝트의 `braking_distance_multiplier`는 실제 차량 성능값이 아니라 과제용 conservative risk adjustment coefficient입니다.
-
-### RiskAnalysisTool
-
-객체 좌표와 속도, ego 차량 속도, V2X 네트워크 상태를 사용해 거리, TTC, base risk score를 계산합니다. VehicleInfoTool의 braking multiplier가 있으면 adjusted score를 계산하고, adjusted score 기준으로 `HIGH`, `MEDIUM`, `LOW`를 결정합니다.
-
-### NetworkQoSTool
-
-V2X 통신 품질을 평가합니다. latency, packet loss, message age가 기준치를 넘으면 `WARNING` 상태와 warning reason을 반환합니다.
-
-### WeatherContextTool
-
-Open-Meteo API를 호출해 현재 위치의 기온, 강수량, 비, 풍속을 조회합니다. 비 또는 강풍이 있으면 safety note를 제공합니다. API 실패 시 fallback weather context를 반환합니다.
-
-### GeminiBriefingAgent
-
-MCP Tool 결과를 종합해 운전자용 한국어 브리핑을 생성합니다. Gemini API Key가 없거나 호출에 실패하면 deterministic fallback briefing을 반환합니다.
-
-## 8. 실행 방법
-
-프로젝트 루트 `v2x-safety-agent/`에서 실행합니다.
-
-### 8.1 Python 환경 준비
+### 13.1 Python 환경 준비
 
 ```bash
+cd v2x-safety-agent
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 8.2 환경변수 설정
+### 13.2 환경변수 설정
 
 ```bash
 cp .env.example .env
 ```
 
-Gemini를 실제 호출하려면 `.env`에 API Key를 넣습니다.
+**최소 설정 (Gemini 브리핑 사용 시):**
 
-```text
-GEMINI_API_KEY=your_key_here
+```env
+GEMINI_API_KEY=your_actual_api_key
 GEMINI_MODEL=gemini-2.5-flash
 ```
 
-API Key가 없어도 fallback으로 시연은 가능합니다.
+**국내 공개 API 확장 (선택사항):**
 
-### 8.3 터미널 1: TCP Server
+```env
+KMA_API_KEY=your_kma_key
+KMA_API_URL=https://...
+KOREA_EXPRESSWAY_API_KEY=your_key
+KOREA_EXPRESSWAY_API_URL=https://...
+MOLIT_TRAFFIC_API_KEY=your_key
+MOLIT_TRAFFIC_API_URL=https://...
+SEOUL_TOPIS_API_KEY=your_key
+SEOUL_TOPIS_API_URL=https://...
+KOREA_EV_CHARGING_API_KEY=your_key
+KOREA_EV_CHARGING_API_URL=https://...
+AIRKOREA_API_KEY=your_key
+AIRKOREA_API_URL=https://...
+```
+
+> API Key가 없어도 모든 Tool은 fallback으로 동작하므로 시스템 전체 실행에 지장이 없습니다.
+
+### 13.3 터미널 1 — TCP Server 실행
 
 ```bash
 python -m server.tcp_server
 ```
 
-기본 endpoint는 `127.0.0.1:9000`입니다.
+```
+==================================================
+V2X Safety Agent - TCP Server
+==================================================
+[SERVER] Listening on 127.0.0.1:9000
+```
 
-포트 충돌 시:
+포트 변경이 필요한 경우:
 
 ```bash
 TCP_SERVER_PORT=9001 python -m server.tcp_server
 ```
 
-### 8.4 터미널 2: FastAPI Bridge
+### 13.4 터미널 2 — FastAPI Bridge 실행
 
 ```bash
 uvicorn backend.api_bridge:app --reload --host 127.0.0.1 --port 8000
 ```
 
-가상환경의 uvicorn을 직접 실행해야 하는 경우:
+Bridge 상태 확인:
 
 ```bash
-.venv/bin/uvicorn backend.api_bridge:app --reload --host 127.0.0.1 --port 8000
+curl http://127.0.0.1:8000/api/health
+# {"status":"ok","service":"V2X Safety FastAPI Bridge"}
 ```
 
-### 8.5 터미널 3: React UI
+### 13.5 터미널 3 — React UI 실행
 
 ```bash
 cd frontend
@@ -402,91 +729,92 @@ npm install
 npm run dev
 ```
 
-브라우저에서 접속:
+브라우저에서 **http://localhost:5173** 접속
 
-```text
-http://localhost:5173
-```
+### 13.6 사용 순서
 
-## 9. 테스트 방법
+1. React UI에서 시나리오를 선택합니다 (기본: S002 `blind_spot_pedestrian`)
+2. **Analyze** 버튼을 클릭합니다
+3. TCP Server 터미널에서 MCP Tool 호출 로그를 확인합니다
+4. React UI에 위험도, AI 브리핑, 증거 지표가 표시됩니다
+5. AI 브리핑이 TTS로 읽어집니다 (브라우저 TTS 지원 시)
+6. AI의 제안에 대해 채팅으로 응답할 수 있습니다
 
-Python 테스트:
+---
+
+## 14. 테스트
+
+### Python 단위 테스트
 
 ```bash
 python -m pytest
 ```
 
-프론트엔드 빌드:
+| 테스트 파일 | 검증 내용 |
+|------------|-----------|
+| `test_risk_analysis.py` | S002 입력 시 `risk_level == "HIGH"` 확인, braking multiplier 적용 시 `adjusted >= base` 확인 |
+| `test_vehicle_info_tool.py` | NHTSA API timeout fallback 시에도 `braking_profile` 존재 확인 |
+| `test_tcp_protocol.py` | `<END>` marker 기반 chunked JSON 수신 검증, 한글 JSON roundtrip 검증 |
+| `test_public_api_tools.py` | Weather/RoadTraffic/EVCharging/AirQuality fallback 동작 및 multiplier 검증 |
+
+### Frontend 빌드 검증
 
 ```bash
 cd frontend
 npm run build
 ```
 
-FastAPI 직접 확인:
+### API 직접 테스트
 
 ```bash
+# Health check
 curl http://127.0.0.1:8000/api/health
-```
 
-S002 분석 요청:
+# 시나리오 목록
+curl http://127.0.0.1:8000/api/scenarios
 
-```bash
+# S002 분석 요청
 curl -X POST http://127.0.0.1:8000/api/analyze \
   -H "Content-Type: application/json" \
   -d '{"scenario_id":"S002","tcp_host":"127.0.0.1","tcp_port":9000}'
 ```
 
-## 10. 시연 순서
+---
 
-1. TCP Server를 실행하고 `Listening on 127.0.0.1:9000` 로그를 확인합니다.
-2. FastAPI Bridge를 실행하고 `/api/health`가 `ok`인지 확인합니다.
-3. React UI를 실행합니다.
-4. 시나리오 `S002 blind_spot_pedestrian`을 선택합니다.
-5. `Analyze`를 클릭합니다.
-6. TCP Server 로그에서 MCP Tool 호출 순서를 확인합니다.
-7. React UI에서 `Risk Level HIGH`를 확인합니다.
-8. `base_risk_score`, `adjusted_risk_score`, `braking_multiplier`를 설명합니다.
-9. VehicleInfoCard에서 `braking_profile`을 설명합니다.
-10. EvidencePanel에서 TTC, Distance, Latency, Packet Loss, Message Age를 설명합니다.
-11. McpTimeline에서 Tool chain을 설명합니다.
-12. TcpFlowPanel에서 React부터 TCP Response까지의 흐름을 설명합니다.
+## 15. 시연 시나리오: S002
 
-## 11. S002 예상 결과
+`S002 blind_spot_pedestrian`은 인프라 센서가 사각지대 보행자를 감지하고, V2X 통신 품질 저하와 도로 환경을 종합하여 **HIGH** 위험으로 판단하는 시나리오입니다.
 
-`S002 blind_spot_pedestrian`은 다음 이유로 `HIGH` 위험이 됩니다.
+### HIGH 위험 판정 근거
 
-- 객체가 보행자입니다.
-- 객체 source가 infrastructure입니다.
-- 거리 약 18m로 20m 미만입니다.
-- TTC가 약 1.6초로 3초 미만입니다.
-- latency가 120ms로 높습니다.
-- packet loss가 4.8%로 높습니다.
-- message age가 180ms로 stale합니다.
+| 조건 | 값 | 가산 |
+|------|-----|------|
+| 보행자 객체 | pedestrian | +0.25 |
+| 인프라 센서 감지 | infrastructure | +0.15 |
+| 거리 < 20m | ~18.25m | +0.20 |
+| TTC < 3초 | ~1.64초 | +0.25 |
+| latency > 100ms | 120ms | +0.10 |
+| packet_loss > 3% | 4.8% | +0.10 |
+| message_age > 150ms | 180ms | +0.10 |
 
-따라서 base risk score가 매우 높고, braking multiplier 적용 후 adjusted score 기준으로도 `HIGH`가 유지됩니다.
+**base_risk_score = 1.0** (상한)
 
-## 12. 남은 한계와 보고서에서 설명할 점
+**보정 계수 적용:**
+- braking_multiplier: 1.00 (passenger sedan)
+- weather_risk_multiplier: 현재 날씨에 따라 결정
+- traffic_risk_multiplier: 1.08 (CONGESTED fallback)
 
-- NHTSA vPIC는 실제 제동거리 또는 제동 성능을 직접 제공하지 않습니다.
-- `braking_distance_multiplier`는 실제 차량 물리 성능이 아니라 vehicle type/body class 기반 과제용 conservative 보정 계수입니다.
-- Gemini API Key가 없거나 `google-genai` 패키지 환경이 맞지 않으면 fallback briefing이 사용됩니다.
-- 외부 API 응답은 네트워크 상태에 따라 success 또는 fallback이 달라질 수 있습니다.
-- TCP/IP 핵심 검증은 React가 아니라 Python TCP Client와 Python TCP Server 사이의 socket 통신에서 발생합니다.
+**adjusted_risk_score ≥ 0.75 → risk_level = HIGH**
 
-## 13. 검증된 실행 경로
+---
 
-개발 중 다음 항목을 검증했습니다.
+## 16. 알려진 한계
 
-- `python -m pytest`: 4개 테스트 통과
-- `npm run build`: TypeScript/Vite build 통과
-- 직접 TCP 요청: `send_v2x_request("S002")`가 `status="success"`, `risk_level="HIGH"` 반환
-- FastAPI Bridge 경유 요청: `/api/analyze`가 TCP Client를 통해 TCP Server에 요청하고 response 반환
-- Gemini 호출 실패 상황에서도 fallback briefing으로 전체 response 유지
-
-## 14. 제출 자료 구성 제안
-
-- `README.md`: 실행 방법, 구조, 안정화 내용, 시연 순서
-- `report/report.md`: 3장 내외 PDF 변환용 보고서
-- 시연 영상: TCP Server 로그, React UI, MCP Timeline, TCP Flow Panel, Risk HIGH 표시 포함
-- GitHub repository: <https://github.com/deephoon/V2X_Agent.git>
+| 항목 | 설명 |
+|------|------|
+| 제동 프로필 | NHTSA vPIC는 실제 제동거리/성능 데이터를 제공하지 않음. `braking_distance_multiplier`는 차량 유형 기반 추정값 |
+| 날씨/교통 API | 국내 API Key 미설정 시 fallback 사용. 실제 실시간 데이터와 차이 가능 |
+| Gemini 의존성 | API Key 미설정 또는 `google-genai` 패키지 문제 시 deterministic fallback 브리핑 사용 |
+| 외부 API 가용성 | 네트워크 상태에 따라 success/fallback이 달라질 수 있음 |
+| TTS | 브라우저 Web Speech API 지원 및 한국어 음성 엔진 유무에 따라 동작 여부가 달라짐 |
+| 동시 접속 | TCP Server는 순차 처리 방식. 동시 다수 요청 시 대기 발생 가능 |

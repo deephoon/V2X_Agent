@@ -29,11 +29,15 @@ Agent Controller
     ↓
 VehicleInfoTool
     ↓
+WeatherContextTool
+    ↓
+RoadTrafficContextTool
+    ↓
 RiskAnalysisTool
     ↓
 NetworkQoSTool
     ↓
-WeatherContextTool
+EVChargingStationTool (HIGH 위험 시)
     ↓
 GeminiBriefingAgent
     ↓
@@ -59,13 +63,15 @@ JSONDecodeError가 발생하면 raw message preview 500자를 로그에 남긴�
 Agent Controller는 다음 순서로 Tool을 호출한다.
 
 1. `VehicleInfoTool`: NHTSA vPIC API로 VIN을 조회하고 차량 정보를 반환한다.
-2. `RiskAnalysisTool`: VehicleInfoTool의 braking profile을 반영하여 위험도를 계산한다.
-3. `NetworkQoSTool`: latency, packet loss, message age를 분석한다.
-4. `WeatherContextTool`: Open-Meteo API로 현장 날씨 맥락을 수집한다.
-5. `GeminiBriefingAgent`: 운전자용 한국어 안전 브리핑을 생성한다.
-6. recommendations를 생성하고 TCP response JSON을 반환한다.
+2. `WeatherContextTool`: KMA 우선 구조와 Open-Meteo fallback으로 날씨 맥락과 weather multiplier를 반환한다.
+3. `RoadTrafficContextTool`: 한국도로공사/국토교통부/서울 TOPIS API 확장 구조와 fallback 교통 맥락을 반환한다.
+4. `RiskAnalysisTool`: 차량, 날씨, 교통 multiplier를 반영하여 위험도를 계산한다.
+5. `NetworkQoSTool`: latency, packet loss, message age를 분석한다.
+6. `EVChargingStationTool`: HIGH 위험 이후 안전 정차/충전 후보를 제안한다.
+7. `GeminiBriefingAgent`: 운전자용 한국어 안전 브리핑을 생성한다.
+8. recommendations를 생성하고 TCP response JSON을 반환한다.
 
-VehicleInfoTool이 RiskAnalysisTool보다 먼저 호출되는 이유는 차량의 conservative braking multiplier를 위험도 분석에 반영하기 위해서이다.
+VehicleInfoTool, WeatherContextTool, RoadTrafficContextTool이 RiskAnalysisTool보다 먼저 호출되는 이유는 차량 제동거리, 날씨, 교통 흐름 보정 계수를 위험도 분석에 반영하기 위해서이다.
 
 ## 6. VehicleInfoTool과 위험도 보정
 
@@ -76,7 +82,10 @@ VehicleInfoTool은 차량 스펙을 조회하고 제동거리 보정 계수를 �
 RiskAnalysisTool은 기본 위험도 계산 후 다음 식을 적용한다.
 
 ```text
-adjusted_risk_score = min(base_risk_score * braking_distance_multiplier, 1.0)
+adjusted_risk_score = min(
+  base_risk_score * braking_multiplier * weather_risk_multiplier * traffic_risk_multiplier,
+  1.0
+)
 ```
 
 최종 `risk_level`은 `adjusted_risk_score` 기준으로 결정된다.
@@ -86,14 +95,19 @@ adjusted_risk_score = min(base_risk_score * braking_distance_multiplier, 1.0)
 본 프로젝트는 2개 이상의 외부 데이터 소스를 사용한다.
 
 - NHTSA vPIC: VIN 기반 차량 정보 조회
-- Open-Meteo: 위치 기반 날씨 조회
+- KMA/Open-Meteo: 위치 기반 날씨 조회
+- 한국도로공사/국토교통부/서울 TOPIS 확장 구조: 도로 교통 맥락 조회
+- 전국전기차충전소표준데이터/한국환경공단 전기차충전소 확장 구조: 안전 정차 및 충전 후보 조회
+- 에어코리아 확장 후보: 대기오염 및 시야 저하 위험 설명
 - Gemini API: 운전자용 AI 브리핑 생성
 
-외부 API 실패 시 전체 앱이 실패하지 않도록 fallback을 둔다. NHTSA 실패 시 VehicleInfoTool은 `status="fallback"`과 braking profile을 반환한다. Open-Meteo 실패 시 WeatherContextTool은 fallback 날씨 정보를 반환한다. Gemini API Key가 없거나 호출에 실패하면 GeminiBriefingAgent는 `source="fallback"` 브리핑을 반환한다.
+본 프로젝트는 public-apis-4Kr에 정리된 국내 공개 API 목록을 참고하여 교통, 날씨, 전기차 충전소, 차량 정보 API를 V2X Safety Agent의 MCP Tool 후보로 설계하였다. 실제 시연에서는 API Key 발급 여부와 안정성을 고려해 fallback 중심으로 동작하되, Tool 구조는 실제 공공 API로 확장 가능하도록 구성하였다.
+
+외부 API 실패 시 전체 앱이 실패하지 않도록 fallback을 둔다. NHTSA 실패 시 VehicleInfoTool은 `status="fallback"`과 braking profile을 반환한다. KMA/Open-Meteo 실패 시 WeatherContextTool은 fallback 날씨 정보를 반환한다. 국내 교통 API key가 없으면 RoadTrafficContextTool은 S002/S003 scenario 기반 fallback 교통 맥락을 반환한다. 전기차 충전소 API key가 없으면 EVChargingStationTool은 숭실대 인근 안전 정차 후보를 반환한다. 에어코리아 API는 AirQualityContextTool 확장 후보로 분리하여 key가 없으면 시야 저하 보정을 적용하지 않는다. Gemini API Key가 없거나 호출에 실패하면 GeminiBriefingAgent는 `source="fallback"` 브리핑을 반환한다.
 
 ## 8. 실생활 지능형 안전 서비스로서의 의미
 
-이 구조는 V2X 데이터, 통신 품질, 외부 환경, 차량 특성을 결합한 실생활 지능형 안전 서비스이다. 단순히 객체 위치만 보는 것이 아니라, 통신 지연과 메시지 신선도, 노면 상태, 차량 유형별 제동거리 보정까지 종합한다. 따라서 운전자에게 더 설명 가능한 위험 판단과 구체적인 대응 권고를 제공할 수 있다.
+이 구조는 V2X 데이터, 통신 품질, 외부 환경, 교통 흐름, 차량 특성을 결합한 실생활 지능형 안전 서비스이다. 단순히 객체 위치만 보는 것이 아니라, 통신 지연과 메시지 신선도, 노면 상태, 도로 혼잡도, 차량 유형별 제동거리 보정까지 종합한다. 따라서 운전자에게 더 설명 가능한 위험 판단과 구체적인 대응 권고를 제공할 수 있다.
 
 ## 9. 실행 및 시연
 
@@ -117,4 +131,4 @@ npm install
 npm run dev
 ```
 
-시연에서는 React UI에서 `S002 blind_spot_pedestrian`을 선택하고 Analyze를 누른다. 서버 로그에서 TCP request 수신, MCP Tool 호출 순서, Gemini fallback 또는 Gemini 호출, TCP response 전송을 확인한다. React UI에서는 `Risk Level HIGH`, `base_risk_score`, `adjusted_risk_score`, `braking_multiplier`, VehicleInfoTool의 `braking_profile`, EvidencePanel의 TTC/Distance/Latency/Packet Loss/Message Age, MCP Timeline, TCP Flow Panel을 확인한다.
+시연에서는 React UI에서 `S002 blind_spot_pedestrian`을 선택하고 Analyze를 누른다. 서버 로그에서 TCP request 수신, MCP Tool 호출 순서, Gemini fallback 또는 Gemini 호출, TCP response 전송을 확인한다. React UI에서는 `Risk Level HIGH`, `base_risk_score`, `adjusted_risk_score`, `braking_multiplier`, `weather_risk_multiplier`, `traffic_risk_multiplier`, VehicleInfoTool의 `braking_profile`, TrafficContextCard, EVChargingStationCard, EvidencePanel의 TTC/Distance/Latency/Packet Loss/Message Age, MCP Timeline, TCP Flow Panel을 확인한다.

@@ -1,6 +1,21 @@
 import math
 
-def analyze_risk(payload: dict, vehicle_info: dict | None = None) -> dict:
+
+def _get_multiplier(container: dict | None, key: str, default: float = 1.0) -> float:
+    if not container:
+        return default
+    try:
+        return float(container.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def analyze_risk(
+    payload: dict,
+    vehicle_info: dict | None = None,
+    weather_context: dict | None = None,
+    traffic_context: dict | None = None,
+) -> dict:
     ego = payload.get("ego", {})
     obj = payload.get("object", {})
     network = payload.get("network", {})
@@ -53,11 +68,21 @@ def analyze_risk(payload: dict, vehicle_info: dict | None = None) -> dict:
     braking_multiplier = 1.0
     if vehicle_info:
         braking_profile = vehicle_info.get("braking_profile") or {}
-        braking_multiplier = float(braking_profile.get("braking_distance_multiplier", 1.0))
+        braking_multiplier = _get_multiplier(braking_profile, "braking_distance_multiplier")
 
-    adjusted_risk_score = min(base_risk_score * braking_multiplier, 1.0)
+    weather_risk_multiplier = _get_multiplier(weather_context, "weather_risk_multiplier")
+    traffic_risk_multiplier = _get_multiplier(traffic_context, "traffic_risk_multiplier")
+
+    adjusted_risk_score = min(
+        base_risk_score * braking_multiplier * weather_risk_multiplier * traffic_risk_multiplier,
+        1.0,
+    )
     if braking_multiplier != 1.0:
         reasons.append(f"차량 제동거리 보정 계수 적용 ({braking_multiplier:.2f}x)")
+    if weather_risk_multiplier != 1.0:
+        reasons.append(f"날씨 위험 보정 계수 적용 ({weather_risk_multiplier:.2f}x)")
+    if traffic_risk_multiplier != 1.0:
+        reasons.append(f"교통 흐름 위험 보정 계수 적용 ({traffic_risk_multiplier:.2f}x)")
     
     if adjusted_risk_score >= 0.75:
         risk_level = "HIGH"
@@ -72,6 +97,8 @@ def analyze_risk(payload: dict, vehicle_info: dict | None = None) -> dict:
         "base_risk_score": round(base_risk_score, 2),
         "adjusted_risk_score": round(adjusted_risk_score, 2),
         "braking_multiplier": round(braking_multiplier, 2),
+        "weather_risk_multiplier": round(weather_risk_multiplier, 2),
+        "traffic_risk_multiplier": round(traffic_risk_multiplier, 2),
         "risk_score": round(adjusted_risk_score, 2),
         "risk_level": risk_level,
         "reasons": reasons
